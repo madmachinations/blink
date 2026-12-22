@@ -28,6 +28,14 @@ def remote_id(value) -> str:
     return text
 
 
+def client_identifier(value) -> str:
+    """Validate the Client-Id response header, which may be numeric or a UUID."""
+    text = str(value)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", text):
+        raise BlinkError("Invalid client identifier")
+    return text
+
+
 def alphanumeric(value: str) -> str:
     return "".join(c for c in value if c.isalnum()).lower()
 
@@ -124,7 +132,7 @@ class BlinkClient:
                         for version in (3, 4)
                     }:
                         if identifier := response.headers.get("Client-Id"):
-                            self._push_client_id = remote_id(identifier)
+                            self._push_client_id = client_identifier(identifier)
                     return value
             except ApiError as error:
                 _LOGGER.debug("Blink request failed: %s HTTP %s", operation, error.status)
@@ -146,22 +154,43 @@ class BlinkClient:
         raise BlinkError("Blink request exhausted retries")
 
     async def associate_push_token(self, token: str) -> None:
-        """Associate this integration's Android session with its own FCM token."""
+        """Associate this integration's Android session with its own FCM token.
+
+        Prefer the numeric client id from /users/info; fall back to the Client-Id
+        response header (numeric or UUID) if Blink answers 404.
+        """
         if not self._push_client_id:
             await self.request("GET", f"/api/v3/accounts/{self.account_id}/homescreen")
-        if not self._push_client_id:
+        candidates = []
+        numeric = str(self.auth.state.get("client_id", ""))
+        if re.fullmatch(r"[0-9]{1,20}", numeric):
+            candidates.append(numeric)
+        if self._push_client_id and self._push_client_id not in candidates:
+            candidates.append(self._push_client_id)
+        if not candidates:
             raise BlinkError("Blink did not return a push client identifier")
-        await self.request(
-            "POST",
-            f"/clients/{self._push_client_id}/update",
-            {
-                "app_version": "60.0 (29834864)",
-                "os_version": "Android 14",
-                "client_name": "Blink Live",
-                "notification_key": token,
-            },
-            client_id=self._push_client_id,
-        )
+        last_error = None
+        for candidate in candidates:
+            try:
+                await self.request(
+                    "POST",
+                    f"/clients/{candidate}/update",
+                    {
+                        "app_version": "60.0 (29834864)",
+                        "os_version": "Android 14",
+                        "client_name": "Blink Live",
+                        "notification_key": token,
+                    },
+                    client_id=candidate,
+                )
+            except ApiError as error:
+                if error.status != 404:
+                    raise
+                last_error = error
+                continue
+            self._push_client_id = candidate
+            return
+        raise last_error
 
     async def acknowledge_push(self, payload: dict) -> None:
         """Send an app receipt, without trusting a push to choose the REST host."""

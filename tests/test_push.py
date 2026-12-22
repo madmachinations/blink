@@ -305,7 +305,7 @@ async def test_google_login_rejection_recovers_android_identity(receiver, monkey
     assert receiver.status == "auth_failed"
 
 
-async def test_blink_client_uses_header_id_and_existing_session(server):
+async def test_blink_client_prefers_numeric_client_id_and_existing_session(server):
     calls = []
 
     async def handler(request):
@@ -315,7 +315,7 @@ async def test_blink_client_uses_header_id_and_existing_session(server):
         )
         if request.path.endswith("homescreen"):
             return web.json_response({}, headers={"Client-Id": "77"})
-        assert request.headers["Client-Id"] == "77"
+        assert request.headers["Client-Id"] == "99"
         return web.Response(status=204)
 
     url = await server(handler)
@@ -354,14 +354,59 @@ async def test_blink_client_uses_header_id_and_existing_session(server):
             }
         )
     assert calls[0][:2] == ("GET", "/api/v3/accounts/1/homescreen")
-    assert calls[1][1] == "/clients/77/update"
+    assert calls[1][1] == "/clients/99/update"
     assert calls[1][2]["notification_key"] == "own-fcm-token"
     assert [call[2]["status"] for call in calls[2:]] == ["RECEIVED", "UNWANTED"]
 
 
-async def test_missing_header_does_not_use_unverified_client_id(receiver):
+async def test_blink_client_falls_back_to_header_id_on_404(server):
+    uuid_id = "0b9c1f6e-1d2a-4e55-9d0a-6f1f3c2a7b10"
+    calls = []
+
+    async def handler(request):
+        calls.append((request.method, request.path))
+        if request.path.endswith("homescreen"):
+            return web.json_response({}, headers={"Client-Id": uuid_id})
+        if request.path == "/clients/99/update":
+            return web.Response(status=404)
+        assert request.headers["Client-Id"] == uuid_id
+        return web.Response(status=204)
+
+    url = await server(handler)
+
+    class LocalClient(BlinkClient):
+        @property
+        def root(self):
+            return url
+
     async with aiohttp.ClientSession() as session:
-        client = BlinkClient(session, {"account_id": 1, "client_id": 99})
+        client = LocalClient(
+            session,
+            {
+                "account_id": 1,
+                "tier": "prod",
+                "client_id": 99,
+                "access_token": "existing-session",
+                "expires_at": time.time() + 3600,
+            },
+        )
+        await client.associate_push_token("own-fcm-token")
+    assert calls[-1] == ("POST", f"/clients/{uuid_id}/update")
+    assert client._push_client_id == uuid_id
+
+
+async def test_missing_header_and_client_id_raises(receiver):
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, {"account_id": 1})
+        client.request = AsyncMock(return_value={})
+        with pytest.raises(BlinkError, match="identifier"):
+            await client.associate_push_token("token")
+        assert client.request.await_count == 1
+
+
+async def test_non_numeric_state_client_id_is_not_used(receiver):
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, {"account_id": 1, "client_id": "../evil"})
         client.request = AsyncMock(return_value={})
         with pytest.raises(BlinkError, match="identifier"):
             await client.associate_push_token("token")
