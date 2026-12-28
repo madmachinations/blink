@@ -64,7 +64,13 @@ def classify(payload: dict) -> str | None:
     if (
         event_type == "pir"
         or (category == "media" and event_type == "cv_motion")
-        or (category == "motion" and event_type in ("cloud_motion", "cam2sm_motion"))
+        # smart_video_description is the "people detected" push (Blink's
+        # smart notifications); seen on a Wired Doorbell 2K+ with no plan,
+        # where it was the only motion push Blink sent.
+        or (
+            category == "motion"
+            and event_type in ("cloud_motion", "cam2sm_motion", "smart_video_description")
+        )
     ):
         return "camera_motion"
     return None

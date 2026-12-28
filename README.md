@@ -304,8 +304,9 @@ expiry, **15 seconds from receipt** by default. If no further motion notificatio
 arrives, the sensor clears. Adjust **Live motion expiry** in Live events options
 for cameras that notify less frequently. This is an estimate based on recent
 notifications, not an explicit motion-ended signal; delayed or missing pushes can
-clear the sensor while movement continues. Both basic motion reports such as
-`motion/cam2sm_motion` and camera motion reports such as `media/cv_motion` restart
+clear the sensor while movement continues. Basic motion reports such as
+`motion/cam2sm_motion`, camera motion reports such as `media/cv_motion`, and the
+"people detected" smart notification `motion/smart_video_description` restart
 the same expiry: whichever arrived most recently keeps motion active. Duplicate
 deliveries and unrecognized notifications do not extend the expiry. Recording-derived
 motion keeps its separate reset delay (60 seconds by default).
