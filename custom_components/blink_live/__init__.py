@@ -136,9 +136,11 @@ async def async_setup_entry(hass, entry):
             f"Blink Live account/device initialization timed out after {SETUP_TIMEOUT} "
             "seconds; retrying"
         ) from None
-    except BlinkError:
+    except BlinkError as error:
         await coordinator.close()
-        raise ConfigEntryNotReady("Blink Live service unavailable") from None
+        # Carry the reason into HA's retry message instead of a generic
+        # "unavailable" (fixed-string BlinkError messages, no credentials).
+        raise ConfigEntryNotReady(f"Blink Live service unavailable: {error}") from None
     except BaseException:
         await coordinator.close()
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)

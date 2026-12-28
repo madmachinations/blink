@@ -1,5 +1,6 @@
 """Hosted sign-in, REST verification, and reauthentication."""
 
+import logging
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -16,6 +17,7 @@ from .blink_live_client.auth import REDIRECT
 from .const import DEFAULT_OPTIONS, DOMAIN
 from .http_events import EVENT_TYPES, METHODS, validate_rule
 
+_LOGGER = logging.getLogger(__name__)
 
 class BlinkLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
@@ -41,7 +43,11 @@ class BlinkLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except AuthError:
                 errors["base"] = "invalid_auth"
                 self.authorization_url = self.client.auth.begin_login()
-            except BlinkError:
+            except BlinkError as error:
+                # Log the reason: the form only says "cannot connect", which hid
+                # the UUID Client-Id failure (upstream issues #9/#10/#12/#15).
+                # BlinkError messages are fixed strings without credentials.
+                _LOGGER.warning("Blink Live sign-in failed: %s", error)
                 errors["base"] = "cannot_connect"
                 self.authorization_url = self.client.auth.begin_login()
             except (ValueError, KeyError, TypeError):
@@ -88,7 +94,8 @@ class BlinkLiveConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "invalid_pin"
             except AuthError:
                 return self.async_abort(reason="invalid_auth")
-            except BlinkError:
+            except BlinkError as error:
+                _LOGGER.warning("Blink Live verification failed: %s", error)
                 errors["base"] = "cannot_connect"
         return self.async_show_form(
             step_id="verification",

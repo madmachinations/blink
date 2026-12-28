@@ -37,7 +37,10 @@ def connection_failure(error: BaseException) -> str:
     if isinstance(error, ConnectionResetError):
         return "connection_reset"
     if isinstance(error, ssl.SSLError):
-        return "tls_protocol"
+        # OpenSSL's reason is a fixed code name (e.g. UNSUPPORTED_PROTOCOL),
+        # not vendor text, and tells a cipher/protocol mismatch apart.
+        reason = getattr(error, "reason", None)
+        return f"tls_protocol, reason={reason}" if isinstance(reason, str) else "tls_protocol"
     if isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
         return "network_unreachable"
     return "connection_error"

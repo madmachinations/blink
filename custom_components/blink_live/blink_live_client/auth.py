@@ -117,6 +117,8 @@ class Auth:
             "hardware_id": self.state["hardware_id"],
             **fields,
         }
+        body = bytearray()
+        content_type = ""
         try:
             async with self.session.post(
                 f"{OAUTH_ROOT}/oauth/token",
@@ -129,15 +131,28 @@ class Auth:
                     raise AuthError("Blink rejected sign-in; authenticate again")
                 if response.status != 200:
                     raise ApiError(response.status)
-                if len(body := await response.content.read(1024 * 1024 + 1)) > 1024 * 1024:
-                    raise BlinkError("Oversized OAuth response")
+                # read(n) returns only the first network fragment that has
+                # arrived, so a token response split over several packets was
+                # cut off and failed to parse ("Invalid OAuth response").
+                # Collect through EOF, bounded, as client.request() does.
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    if len(body) + len(chunk) > 1024 * 1024:
+                        raise BlinkError("Oversized OAuth response")
+                    body.extend(chunk)
+                content_type = response.headers.get("Content-Type", "")
                 import json
 
                 data = json.loads(body)
         except (aiohttp.ClientError, TimeoutError):
             raise BlinkError("Blink authentication service unavailable") from None
         except (ValueError, TypeError):
-            raise BlinkError("Invalid OAuth response") from None
+            # Shape only (type, size, first byte), never the body: a partial
+            # token response could contain credentials.
+            first = chr(body[0]) if body else "none"
+            raise BlinkError(
+                f"Invalid OAuth response (content-type {content_type.split(';')[0] or 'none'}, "
+                f"{len(body)} bytes, starts with {first!r})"
+            ) from None
         if not isinstance(data, dict) or not isinstance(data.get("access_token"), str):
             raise BlinkError("Invalid OAuth token response")
         refresh = data.get("refresh_token") or self.state.get("refresh_token")
