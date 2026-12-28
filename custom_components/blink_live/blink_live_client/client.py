@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
@@ -597,15 +597,95 @@ class BlinkClient:
         return url
 
     async def cloud_clips(self, since: str | None = None) -> list[Clip]:
-        """Read cloud media changes without updating viewed flags or deleting originals.
+        """Read cloud media without updating viewed flags or deleting originals.
 
-        The established v1 changed-media endpoint uses numbered pages terminated
-        by an empty page. Never commit an incomplete scan as a successful baseline.
+        The current Android app lists cloud media with POST v4/accounts/{id}/media
+        (start_time/end_time window, pagination_key paging, rows carry device_id).
+        The older v1 changed-media endpoint still answers but returned no rows for
+        a 2026-12 account whose app showed clips, so v4 comes first and v1 is only
+        the fallback when v4 is refused (404/405). Never commit an incomplete scan
+        as a successful baseline.
         """
         try:
+            try:
+                return await self._cloud_clips_v4(since)
+            except ApiError as error:
+                if error.status not in (404, 405):
+                    raise
+                _LOGGER.debug("Cloud media v4 refused (HTTP %s); using v1", error.status)
             return await self._cloud_clips(since)
         except (KeyError, TypeError, ValueError):
             raise BlinkError("Invalid cloud recording metadata") from None
+
+    async def _cloud_clips_v4(self, since: str | None) -> list[Clip]:
+        now = datetime.now(UTC)
+        start = (
+            datetime.fromisoformat(since.replace("Z", "+00:00"))
+            if since
+            else now - timedelta(days=30)
+        )
+        clips = {}
+        cursor = None
+        seen_cursors = set()
+        for _ in range(100):
+            query = {
+                "start_time": start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_time": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            if cursor is not None:
+                query["pagination_key"] = cursor
+            data = await self.request(
+                "POST", f"/api/v4/accounts/{self.account_id}/media?{urlencode(query)}", {}
+            )
+            rows = data.get("media")
+            if not isinstance(rows, list):
+                raise BlinkError("Invalid cloud recording list")
+            if self.observer:
+                self.observer("cloud_media", {"clips": rows})
+            for row in rows:
+                if row.get("deleted") or not row.get("media"):
+                    continue
+                # Live views are saved as clips while a plan or trial is active;
+                # archiving them would file every look at the camera as a recording.
+                if row.get("source") == "liveview" or row.get("event_type") == "liveview":
+                    continue
+                network = int(remote_id(row["network_id"]))
+                device_id = int(remote_id(row["device_id"]))
+                candidates = [
+                    d
+                    for d in self.devices.values()
+                    if d.network_id == network and d.id == device_id
+                ]
+                # "device" is the model code (e.g. freesia); it separates a camera and
+                # a doorbell that happen to share a numeric id.
+                if len(candidates) > 1 and row.get("device"):
+                    candidates = [d for d in candidates if d.model == row["device"]]
+                if len(candidates) != 1:
+                    continue
+                created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                # Validate before persisting, and again before sending credentials.
+                self.resource_url(row["media"])
+                clip = Clip(
+                    self.account_id,
+                    network,
+                    None,
+                    remote_id(row["id"]),
+                    "",
+                    candidates[0].key,
+                    created.astimezone(UTC).isoformat(),
+                    source="cloud",
+                    media_path=row["media"],
+                )
+                clips[clip.key] = clip
+            cursor = data.get("pagination_key")
+            if cursor is None or not rows:
+                return sorted(clips.values(), key=lambda clip: clip.created_at)
+            if cursor in seen_cursors:
+                raise BlinkError("Cloud media pagination did not advance")
+            seen_cursors.add(cursor)
+        raise BlinkError("Cloud media page limit exceeded")
 
     async def _cloud_clips(self, since: str | None) -> list[Clip]:
         clips = {}

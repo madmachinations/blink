@@ -31,6 +31,7 @@ async def test_cloud_pagination_attribution_deleted_and_observations(device):
         client.devices = {device.key: device}
         client.request = AsyncMock(
             side_effect=[
+                ApiError(404),
                 {
                     "media": [
                         media_row(),
@@ -51,7 +52,7 @@ async def test_cloud_pagination_attribution_deleted_and_observations(device):
         assert clips[0].created_at.endswith("+00:00")
         assert clips[0].event_data()["sync_module_id"] is None
         assert "media_path" not in clips[0].event_data()
-        calls = client.request.call_args_list
+        calls = client.request.call_args_list[1:]
         assert all(call.args[0] == "GET" for call in calls)
         assert [parse_qs(urlsplit(call.args[1]).query)["page"] for call in calls] == [
             ["0"],
@@ -74,7 +75,7 @@ async def test_cloud_rejects_bad_metadata_and_foreign_media(rows, device):
     async with aiohttp.ClientSession() as session:
         client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
         client.devices = {device.key: device}
-        client.request = AsyncMock(return_value={"media": rows})
+        client.request = AsyncMock(side_effect=[ApiError(404), {"media": rows}])
         with pytest.raises(BlinkError):
             await client.cloud_clips()
 
@@ -83,10 +84,12 @@ async def test_cloud_repeated_page_fails_without_partial_success(device):
     async with aiohttp.ClientSession() as session:
         client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
         client.devices = {device.key: device}
-        client.request = AsyncMock(return_value={"media": [media_row()]})
+        client.request = AsyncMock(
+            side_effect=[ApiError(404), {"media": [media_row()]}, {"media": [media_row()]}]
+        )
         with pytest.raises(BlinkError, match="pagination"):
             await client.cloud_clips()
-        assert client.request.await_count == 2
+        assert client.request.await_count == 3
 
 
 async def test_cloud_stream_does_not_need_usb_or_create_commands(clip, monkeypatch):
@@ -191,3 +194,64 @@ async def test_cloud_atomic_download_failure_and_local_only_retention(clip, memo
         await recordings.download(cloud.key)
     assert list(tmp_path.iterdir()) == []
     assert memory.events == []
+
+
+def v4_row(**changes):
+    return {
+        "id": 123456789,
+        "device_id": 3,
+        "network_id": 2,
+        "device": "lotus",
+        "source": "pir",
+        "event_type": "motion",
+        "created_at": "2026-12-27T21:41:03+00:00",
+        "deleted": False,
+        "media": "https://rest-prod.immedia-semi.com/api/v2/accounts/1/media/clip/1.mp4",
+        **changes,
+    }
+
+
+async def test_cloud_v4_pages_skips_liveviews_and_matches_device_id(device):
+    other = replace(device, id=3, kind="camera", model="sonoran")
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
+        client.devices = {device.key: device, other.key: other}
+        client.request = AsyncMock(
+            side_effect=[
+                {
+                    "media": [
+                        v4_row(),
+                        v4_row(id=2, source="liveview", event_type="liveview"),
+                        v4_row(id=3, deleted=True),
+                        v4_row(id=4, device_id=999),
+                    ],
+                    "pagination_key": 10,
+                },
+                {"media": [v4_row(id=5, device="sonoran")], "pagination_key": None},
+            ]
+        )
+        clips = await client.cloud_clips("2026-12-26T00:00:00+00:00")
+        assert [(clip.id, clip.camera_key) for clip in clips] == [
+            ("123456789", device.key),
+            ("5", other.key),
+        ]
+        calls = client.request.call_args_list
+        assert all(call.args[0] == "POST" and "/api/v4/accounts/1/media?" in call.args[1]
+                   for call in calls)
+        assert parse_qs(urlsplit(calls[0].args[1]).query)["start_time"] == [
+            "2026-12-26T00:00:00Z"
+        ]
+        assert "pagination_key" not in parse_qs(urlsplit(calls[0].args[1]).query)
+        assert parse_qs(urlsplit(calls[1].args[1]).query)["pagination_key"] == ["10"]
+
+
+async def test_cloud_v4_refuses_foreign_media_and_repeated_cursor(device):
+    async with aiohttp.ClientSession() as session:
+        client = BlinkClient(session, {"account_id": 1, "tier": "prod"})
+        client.devices = {device.key: device}
+        client.request = AsyncMock(return_value={"media": [v4_row(media="https://evil.example/v")]})
+        with pytest.raises(BlinkError):
+            await client.cloud_clips()
+        client.request = AsyncMock(return_value={"media": [v4_row()], "pagination_key": 7})
+        with pytest.raises(BlinkError, match="pagination"):
+            await client.cloud_clips()
